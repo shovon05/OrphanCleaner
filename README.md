@@ -6,17 +6,27 @@ Find the files that uninstalled apps leave behind in `~/Library`, review them, a
 
 One file. No dependencies. No `sudo`.
 
-## Quick start
+## Install
 
 ```bash
-python3 orphan_cleaner.py            # scan only, changes nothing
-python3 orphan_cleaner.py clean      # choose items and move them to quarantine
-python3 orphan_cleaner.py sessions   # list quarantined sessions
-python3 orphan_cleaner.py restore ID # undo
-python3 orphan_cleaner.py purge ID   # delete forever and free the space
+git clone https://github.com/YOUR_USERNAME/mac-orphan-cleaner.git
+cd mac-orphan-cleaner && ./install.sh
 ```
 
-In `clean`, type `safe` to select all rebuildable items, or numbers such as `1,3,5-8`.
+## Use
+
+```bash
+orphan              # interactive menu
+orphan scan         # show leftovers, changes nothing
+orphan clean        # pick with arrows and space, then quarantine
+orphan sessions     # list quarantine sessions
+orphan restore ID   # undo
+orphan purge ID     # delete forever and free the space
+```
+
+Without installing, use `python3 orphan_cleaner.py` in place of `orphan`.
+
+To protect items, add their names to `~/.orphan-cleaner/whitelist`, one per line (`com.example.*` works).
 
 ## How it decides
 

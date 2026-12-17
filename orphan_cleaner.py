@@ -5,6 +5,8 @@ Nothing is deleted by "scan" or "clean". "clean" only MOVES items to a
 quarantine folder, so "restore" can put them back. Only "purge" deletes.
 """
 import argparse
+import curses
+from fnmatch import fnmatch
 import json
 import os
 import plistlib
@@ -246,7 +248,7 @@ def list_folder(folder):
         return []
 
 
-def scan(installed, library, min_age_days=14):
+def scan(installed, library, min_age_days=14, keep=()):
     """Return leftovers. 'safe' can be rebuilt, 'review' may hold your data."""
     results, opened = [], open_files()
     oldest_allowed = time.time() - min_age_days * 86400
@@ -274,6 +276,8 @@ def scan(installed, library, min_age_days=14):
     # Broken startup items are reported whatever their age.
     results = [r for r in results
                if r["folder"] == "LaunchAgents" or r["time"] <= oldest_allowed]
+    results = [r for r in results
+               if not any(fnmatch(Path(r["path"]).name.lower(), k) for k in keep)]
     return sorted(results, key=lambda r: (r["tier"] != "safe", -r["size"]))
 
 
@@ -297,21 +301,84 @@ def show(results):
     print("safe = the app can rebuild it | review = may contain your data, check first")
 
 
-def choose(answer, results):
-    """'safe' or '1,3,5-8' -> list of items. Raise ValueError on bad input."""
-    answer = answer.strip().lower()
-    if answer in ("", "q"):
+def read_whitelist(root):
+    """Names the user never wants listed, one per line. * is allowed."""
+    try:
+        lines = (root / "whitelist").read_text().splitlines()
+    except OSError:
         return []
-    if answer == "safe":
-        return [r for r in results if r["tier"] == "safe"]
-    numbers = set()
-    for part in answer.split(","):
-        start, _, end = part.partition("-")
-        first, last = int(start), int(end or start)
-        if not 1 <= first <= last <= len(results):
-            raise ValueError(part)
-        numbers.update(range(first, last + 1))
-    return [results[n - 1] for n in sorted(numbers)]
+    return [l.strip().lower() for l in lines if l.strip() and not l.startswith("#")]
+
+
+def press(key, cursor, picked, results):
+    """Apply one key press. Return the new cursor position."""
+    if key in (curses.KEY_UP, ord("k")):
+        return (cursor - 1) % len(results)
+    if key in (curses.KEY_DOWN, ord("j")):
+        return (cursor + 1) % len(results)
+    if key == ord(" "):
+        picked ^= {cursor}
+    if key == ord("a"):
+        picked |= {n for n, r in enumerate(results) if r["tier"] == "safe"}
+    if key == ord("n"):
+        picked.clear()
+    return cursor
+
+
+def draw(screen, title, lines, cursor, footer):
+    screen.erase()
+    height, width = screen.getmaxyx()
+    room = max(height - 4, 1)
+    first = max(0, cursor - room + 1)
+
+    def write(row, text, style=0):
+        if row < height:
+            screen.addnstr(row, 0, text, max(width - 1, 1), style)
+
+    write(0, title, curses.A_BOLD)
+    for row, line in enumerate(lines[first:first + room]):
+        write(row + 2, line, curses.A_REVERSE if first + row == cursor else 0)
+    write(height - 1, footer)
+
+
+def checklist(screen, results):
+    """Space selects, Enter continues, q cancels."""
+    curses.curs_set(0)
+    cursor, picked = 0, set()
+    while True:
+        lines = [f" [{'x' if n in picked else ' '}] {r['tier']:<7}{pretty(r['size']):>9}  "
+                 f"{r['folder']}/{Path(r['path']).name}" for n, r in enumerate(results)]
+        total = sum(results[n]["size"] for n in picked)
+        draw(screen, f"Select leftovers: {len(picked)} selected, {pretty(total)}", lines,
+             cursor, "arrows move | space select | a all safe | n none | enter ok | q cancel")
+        key = screen.getch()
+        if key == ord("q"):
+            return []
+        if key in (10, 13, curses.KEY_ENTER):
+            return [results[n] for n in sorted(picked)]
+        cursor = press(key, cursor, picked, results)
+
+
+MENU = [("scan", "Show leftovers (changes nothing)"),
+        ("clean", "Select leftovers and quarantine them"),
+        ("sessions", "List quarantine sessions"),
+        ("restore", "Undo a session"),
+        ("purge", "Delete a session forever"),
+        ("quit", "Exit")]
+
+
+def menu(screen):
+    curses.curs_set(0)
+    cursor = 0
+    while True:
+        lines = [f"  {name:<10}{about}" for name, about in MENU]
+        draw(screen, "Mac Orphan Cleaner", lines, cursor, "arrows move | enter select | q quit")
+        key = screen.getch()
+        if key == ord("q"):
+            return "quit"
+        if key in (10, 13, curses.KEY_ENTER):
+            return MENU[cursor][0]
+        cursor = press(key, cursor, set(), MENU) if key != ord("a") else cursor
 
 
 def quarantine(items, root):
@@ -368,7 +435,7 @@ def restore(session):
 
 def main():
     parser = argparse.ArgumentParser(description="Safe macOS leftover cleaner")
-    parser.add_argument("command", nargs="?", default="scan",
+    parser.add_argument("command", nargs="?",
                         choices=["scan", "clean", "sessions", "restore", "purge"])
     parser.add_argument("session", nargs="?", help="session ID (restore / purge)")
     parser.add_argument("--min-age", type=int, default=14,
@@ -379,14 +446,24 @@ def main():
     if os.geteuid() == 0:
         sys.exit("Do not run this with sudo.")
     root = HOME / ".orphan-cleaner"
+    command, session_id = args.command, args.session
 
-    if args.command == "sessions":
-        for session in sorted(root.glob("*")):
+    if command is None:
+        command = curses.wrapper(menu)
+        if command == "quit":
+            return
+        if command in ("restore", "purge"):
+            for session in sorted(p for p in root.glob("*") if p.is_dir()):
+                print(session.name)
+            session_id = input("Session ID: ").strip()
+
+    if command == "sessions":
+        for session in sorted(p for p in root.glob("*") if p.is_dir()):
             size = size_and_time(session)[0]
             print(f"{session.name}  {pretty(size)}")
-    elif args.command in ("restore", "purge"):
-        session = session_path(args.session or "", root)
-        if args.command == "restore":
+    elif command in ("restore", "purge"):
+        session = session_path(session_id or "", root)
+        if command == "restore":
             restore(session)
         elif input("Delete forever? Type DELETE: ") == "DELETE":
             shutil.rmtree(session)
@@ -397,14 +474,13 @@ def main():
         if installed.app_count < 5:
             sys.exit("Could not read the installed apps reliably. Stopping for safety.")
         print(f"Found {installed.app_count} installed apps and helpers.")
-        results = scan(installed, HOME / "Library", args.min_age)
-        show(results)
-        if args.command == "clean" and results:
-            try:
-                chosen = choose(input("\nSelect (safe, 1,3,5-8, or q): "), results)
-            except ValueError:
-                sys.exit("Invalid selection. Nothing changed.")
+        results = scan(installed, HOME / "Library", args.min_age, read_whitelist(root))
+        if command != "clean" or not results:
+            show(results)
+        else:
+            chosen = curses.wrapper(checklist, results)
             if not chosen:
+                print("Nothing changed.")
                 return
             for item in chosen:
                 print(f"  {item['path']}")
@@ -412,8 +488,8 @@ def main():
                 return
             session, moved = quarantine(chosen, root)
             print(f"\nMoved {moved} item(s). Space is freed only after purge.")
-            print(f"Undo:   python3 orphan_cleaner.py restore {session.name}")
-            print(f"Delete: python3 orphan_cleaner.py purge {session.name}")
+            print(f"Undo:   {sys.argv[0]} restore {session.name}")
+            print(f"Delete: {sys.argv[0]} purge {session.name}")
 
 
 if __name__ == "__main__":
