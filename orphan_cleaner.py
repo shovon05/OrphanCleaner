@@ -6,6 +6,7 @@ Nothing is deleted by scanning. Cleaning moves items to a quarantine folder
 you purge a quarantine session or run Homebrew cleanup.
 """
 import argparse
+from contextlib import contextmanager
 from fnmatch import fnmatch
 import json
 import os
@@ -810,41 +811,52 @@ def self_uninstall(root):
 
 # --- Interactive Terminal UI (Mole-inspired, zero external deps) ---
 
-def _read_key():
-    """Read a single keypress cleanly (arrows, enter, space, digits, letters)."""
+@contextmanager
+def _cbreak_terminal():
+    """Keep terminal in cbreak mode across menu redraws so arrow keys never stall."""
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     try:
-        tty.setraw(fd)
-        ch = sys.stdin.read(1)
-        if ch == "\x1b":
-            # Wait briefly for escape sequence bytes
-            ready, _, _ = select.select([fd], [], [], 0.05)
-            if not ready:
-                return "ESC"
-            seq = sys.stdin.read(1)
-            if seq in ("[", "O"):
-                ready2, _, _ = select.select([fd], [], [], 0.05)
-                if not ready2:
-                    return "ESC"
-                code = sys.stdin.read(1)
-                # Drain any extra CSI parameter bytes (e.g. '~')
-                while select.select([fd], [], [], 0.01)[0]:
-                    extra = sys.stdin.read(1)
-                    if extra.isalpha() or extra == "~":
-                        break
-                if code == "A":
-                    return "UP"
-                if code == "B":
-                    return "DOWN"
-            return "ESC"
-        if ch in ("\r", "\n"):
-            return "ENTER"
-        if ch == "\x03":
-            raise KeyboardInterrupt
-        return ch
+        tty.setcbreak(fd)
+        yield fd
     finally:
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def _read_key(fd=None):
+    """Read a single keypress via unbuffered os.read (fixes TextIOWrapper + select bug)."""
+    if fd is None:
+        with _cbreak_terminal() as active_fd:
+            return _read_key(active_fd)
+    b = os.read(fd, 1)
+    if not b:
+        return "ESC"
+    if b == b"\x1b":
+        ready, _, _ = select.select([fd], [], [], 0.05)
+        if not ready:
+            return "ESC"
+        seq = os.read(fd, 1)
+        if seq in (b"[", b"O"):
+            buf = b""
+            while select.select([fd], [], [], 0.05)[0]:
+                nxt = os.read(fd, 1)
+                buf += nxt
+                if nxt.isalpha() or nxt == b"~":
+                    break
+            if buf.endswith(b"A"):
+                return "UP"
+            if buf.endswith(b"B"):
+                return "DOWN"
+            if buf.endswith(b"C"):
+                return "RIGHT"
+            if buf.endswith(b"D"):
+                return "LEFT"
+        return "OTHER"
+    if b in (b"\r", b"\n"):
+        return "ENTER"
+    if b == b"\x03":
+        raise KeyboardInterrupt
+    return b.decode("utf-8", "replace")
 
 
 def pick_option(title, options, subtitle=None):
@@ -859,32 +871,33 @@ def pick_option(title, options, subtitle=None):
         return len(options) - 1
 
     cursor = 0
-    while True:
-        clear_screen()
-        draw_box(title, subtitle)
-        print()
+    with _cbreak_terminal() as fd:
+        while True:
+            clear_screen()
+            draw_box(title, subtitle)
+            print()
 
-        for idx, (label, desc) in enumerate(options):
-            num = f"{idx + 1}."
-            if idx == cursor:
-                print(f"  {green('➜')} {bold(green(f'{num} {label}'))}")
-                print(f"      {dim(desc)}")
-            else:
-                print(f"    {dim(num)} {label}")
-                print(f"      {dim(desc)}")
+            for idx, (label, desc) in enumerate(options):
+                num = f"{idx + 1}."
+                if idx == cursor:
+                    print(f"  {green('➜')} {bold(green(f'{num} {label}'))}")
+                    print(f"      {dim(desc)}")
+                else:
+                    print(f"    {dim(num)} {label}")
+                    print(f"      {dim(desc)}")
 
-        print(dim("\n  ↑/↓ move  •  1-9 quick jump  •  Enter select  •  q quit"))
-        key = _read_key()
-        if key == "UP":
-            cursor = (cursor - 1) % len(options)
-        elif key == "DOWN":
-            cursor = (cursor + 1) % len(options)
-        elif key == "ENTER":
-            return cursor
-        elif key in ("q", "Q", "ESC"):
-            return len(options) - 1
-        elif key.isdigit() and 1 <= int(key) <= len(options):
-            return int(key) - 1
+            print(dim("\n  ↑/↓ (or j/k) move  •  1-9 quick jump  •  Enter select  •  q quit"))
+            key = _read_key(fd)
+            if key in ("UP", "k", "K"):
+                cursor = (cursor - 1) % len(options)
+            elif key in ("DOWN", "j", "J"):
+                cursor = (cursor + 1) % len(options)
+            elif key == "ENTER":
+                return cursor
+            elif key in ("q", "Q", "ESC"):
+                return len(options) - 1
+            elif key.isdigit() and 1 <= int(key) <= len(options):
+                return int(key) - 1
 
 
 def pick_items_interactive(results):
@@ -897,51 +910,52 @@ def pick_items_interactive(results):
     page_size = max(shutil.get_terminal_size((80, 24)).lines - 13, 8)
     max_label = max(term_width() - 28, 24)
 
-    while True:
-        clear_screen()
-        selected_size = sum(results[i]["size"] for i in picked)
-        draw_box(
-            "Select Leftovers to Quarantine",
-            f"Selected {len(picked)}/{len(results)} items  |  Reclaimable: {pretty(selected_size)}",
-        )
-        print()
+    with _cbreak_terminal() as fd:
+        while True:
+            clear_screen()
+            selected_size = sum(results[i]["size"] for i in picked)
+            draw_box(
+                "Select Leftovers to Quarantine",
+                f"Selected {len(picked)}/{len(results)} items  |  Reclaimable: {pretty(selected_size)}",
+            )
+            print()
 
-        start = max(0, cursor - page_size + 1)
-        end = min(len(results), start + page_size)
-        for i in range(start, end):
-            r = results[i]
-            mark = green("[✓]") if i in picked else dim("[ ]")
-            tier_tag = green("SAFE  ") if r["tier"] == "safe" else yellow("REVIEW")
-            size_str = f"{pretty(r['size']):>8}"
-            label = f"{r['folder']}/{r['name']}"
-            if len(label) > max_label:
-                label = label[: max_label - 3] + "..."
-            line = f" {mark} {tier_tag} {size_str}  {label}"
-            if i == cursor:
-                print(" " + bold(cyan("➜")) + line)
-            else:
-                print("  " + line)
+            start = max(0, cursor - page_size + 1)
+            end = min(len(results), start + page_size)
+            for i in range(start, end):
+                r = results[i]
+                mark = green("[✓]") if i in picked else dim("[ ]")
+                tier_tag = green("SAFE  ") if r["tier"] == "safe" else yellow("REVIEW")
+                size_str = f"{pretty(r['size']):>8}"
+                label = f"{r['folder']}/{r['name']}"
+                if len(label) > max_label:
+                    label = label[: max_label - 3] + "..."
+                line = f" {mark} {tier_tag} {size_str}  {label}"
+                if i == cursor:
+                    print(" " + bold(cyan("➜")) + line)
+                else:
+                    print("  " + line)
 
-        if len(results) > page_size:
-            print(dim(f"\n  Showing {start + 1}-{end} of {len(results)}"))
-        print(dim("\n  " + "─" * (term_width() - 6)))
-        print(dim("  ↑/↓ move  •  Space toggle  •  a all safe  •  n none  •  Enter confirm  •  q cancel"))
+            if len(results) > page_size:
+                print(dim(f"\n  Showing {start + 1}-{end} of {len(results)}"))
+            print(dim("\n  " + "─" * (term_width() - 6)))
+            print(dim("  ↑/↓ (or j/k) move  •  Space toggle  •  a all safe  •  n none  •  Enter confirm  •  q cancel"))
 
-        key = _read_key()
-        if key == "UP":
-            cursor = (cursor - 1) % len(results)
-        elif key == "DOWN":
-            cursor = (cursor + 1) % len(results)
-        elif key == " ":
-            picked ^= {cursor}
-        elif key in ("a", "A"):
-            picked |= {i for i, r in enumerate(results) if r["tier"] == "safe"}
-        elif key in ("n", "N"):
-            picked.clear()
-        elif key == "ENTER":
-            return [results[i] for i in sorted(picked)]
-        elif key in ("q", "Q", "ESC"):
-            return []
+            key = _read_key(fd)
+            if key in ("UP", "k", "K"):
+                cursor = (cursor - 1) % len(results)
+            elif key in ("DOWN", "j", "J"):
+                cursor = (cursor + 1) % len(results)
+            elif key == " ":
+                picked ^= {cursor}
+            elif key in ("a", "A"):
+                picked |= {i for i, r in enumerate(results) if r["tier"] == "safe"}
+            elif key in ("n", "N"):
+                picked.clear()
+            elif key == "ENTER":
+                return [results[i] for i in sorted(picked)]
+            elif key in ("q", "Q", "ESC"):
+                return []
 
 
 def print_scan_report(results, brew_info=None):

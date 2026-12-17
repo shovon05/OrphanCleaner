@@ -1,6 +1,7 @@
 import json
 import os
 import plistlib
+import pty
 import tempfile
 import time
 import unittest
@@ -162,6 +163,29 @@ class TestOrphanCleaner(unittest.TestCase):
             self.assertIn("export BAZ=1", content)
             self.assertNotIn("Mac Orphan Cleaner", content)
             self.assertFalse(oc.remove_zshrc_block(zshrc))
+
+    def test_read_key_arrow_keys_over_pty(self):
+        master, slave = pty.openpty()
+        old_stdin = os.dup(0)
+        try:
+            os.dup2(slave, 0)
+            os.close(slave)
+            with oc._cbreak_terminal() as fd:
+                for payload, expected in (
+                    (b"\x1b[A", "UP"),
+                    (b"\x1b[B", "DOWN"),
+                    (b"\x1bOA", "UP"),
+                    (b"\x1bOB", "DOWN"),
+                    (b"\x1b[1;2A", "UP"),
+                    (b"\r", "ENTER"),
+                    (b" ", " "),
+                ):
+                    os.write(master, payload)
+                    self.assertEqual(oc._read_key(fd), expected)
+        finally:
+            os.dup2(old_stdin, 0)
+            os.close(old_stdin)
+            os.close(master)
 
 
 if __name__ == "__main__":
